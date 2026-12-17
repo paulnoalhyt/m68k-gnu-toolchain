@@ -1,0 +1,96 @@
+name: Build m68k toolchain
+
+# Pull requests and manual runs build and test the toolchain and keep it as a
+# workflow artifact. Pushing a tag like m68k-gcc-10.5.0-1 also publishes a
+# GitHub release with the toolchains, the sources and SHA256SUMS.
+on:
+  push:
+    branches: [main]
+    tags: ['m68k-gcc-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04,     arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      # The source tarballs crosstool-NG downloads. Their versions and
+      # checksums come from the pinned crosstool-NG commit (in the Dockerfile)
+      # and the configuration (in build.sh).
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: sources-${{ hashFiles('Dockerfile', 'build.sh') }}
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Build the builder image
+        run: docker build -t m68k-gnu-builder .
+
+      - name: Build, package and check the toolchain
+        run: |
+          mkdir -p out cache
+          docker run --rm -e OUT_OWNER="$(id -u):$(id -g)" \
+            -v "$PWD/out:/out" -v "$PWD/cache:/cache" m68k-gnu-builder
+
+      - name: Test in a clean python:3.9-slim-bookworm image
+        run: scripts/test-runtime.sh out/m68k-unknown-linux-gnu-gcc-*-${{ matrix.arch }}-linux.tar.xz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m68k-${{ matrix.arch }}
+          path: out/*.tar.xz
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'x86_64'
+        with:
+          name: sources
+          path: out/sources/
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write          # only this job can create releases
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m68k-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sources
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "GNU toolchain for m68k Linux (m68k-unknown-linux-gnu: GCC 10.5.0, binutils 2.43.1, glibc 2.40), built with crosstool-NG. The source tarballs used for the build, and crosstool-NG itself, are attached (GPL)."
